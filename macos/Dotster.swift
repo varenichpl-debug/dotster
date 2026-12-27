@@ -13,6 +13,8 @@ struct DotsterTask: Codable, Identifiable, Equatable {
     var project: String?
     var resume: String?
     var etaSeconds: Int?
+    var scheduledAt:String? = nil
+    var scheduleTitle:String? = nil
     let created: Date
     var updated: Date
     var done: Bool { status == "complete" || status == "cancelled" }
@@ -83,10 +85,20 @@ final class DotsterStore {
         var info=stat()
         guard lstat(stateURL.path,&info)==0,(info.st_mode&S_IFMT)==S_IFREG,info.st_uid==getuid(),(info.st_mode&0o077)==0,
               info.st_size<=20_000_000 else { throw DotsterError(text:"Небезопасный или слишком большой файл состояния") }
-        return try JSONDecoder().decode(DotsterState.self,from:Data(contentsOf:stateURL))
+        let decoder=JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let c=try decoder.singleValueContainer()
+            if let text=try? c.decode(String.self),let date=dotsterISODate(text){return date}
+            // Mac 1.0 saved Apple reference-date seconds. Preserve old stores.
+            if let seconds=try? c.decode(Double.self),seconds.isFinite{return Date(timeIntervalSinceReferenceDate:seconds)}
+            throw DotsterError(text:"Неверная дата в локальной базе")
+        }
+        let state=try decoder.decode(DotsterState.self,from:Data(contentsOf:stateURL))
+        guard state.schema==1 else{throw DotsterError(text:"Неподдерживаемая версия локальной базы")}
+        return state
     }
     private func writeUnlocked(_ state:DotsterState) throws {
-        let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
+        let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys];encoder.dateEncodingStrategy = .iso8601
         let bytes=try encoder.encode(state)
         guard bytes.count<=20_000_000 else { throw DotsterError(text:"Достигнут предел локальной базы") }
         try bytes.write(to:stateURL,options:.atomic)
@@ -96,6 +108,11 @@ final class DotsterStore {
     func change(_ update:(inout DotsterState)throws->Void) throws {
         try withLock { var state=try readUnlocked();try update(&state);try writeUnlocked(state) }
     }
+}
+func dotsterISODate(_ text:String)->Date?{
+    guard text.count<=64,text.range(of:"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",options:.regularExpression) != nil else{return nil}
+    let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    return f.date(from:text) ?? ISO8601DateFormatter().date(from:text)
 }
 let acceptedStatuses:Set<String>=["running","queued","review","waiting","blocked","deferred","failed","complete","cancelled","unknown"]
 func validIdentifier(_ text:String)->Bool { text.range(of:"^[A-Za-z0-9._-]{1,80}$",options:.regularExpression) != nil }
@@ -116,11 +133,12 @@ let cliHelp="""
 Dotster — локальный CLI (вызов: исполняемый файл --cli ...)
   bootstrap
   show
-  task ID "Название" STATUS [--progress 0..100] [--detail "Этап"] [--tool "Приложение"] [--project ID] [--resume-prompt "Продолжение"] [--eta-seconds N]
+  task ID "Название" STATUS [--progress 0..100] [--detail "Этап"] [--tool "Приложение"] [--project ID] [--resume-prompt "Продолжение"] [--eta-seconds N] [--scheduled-at ISO8601|unknown] [--schedule-title "Короткое название"]
   project ID "Название" [--detail "Описание"]
   self-test
 STATUS: running, queued, review, waiting, blocked, deferred, failed, complete, cancelled, unknown
 Процент без --progress сохраняется. Для явного сброса: --progress unknown.
+Расписание записывается только явно: --scheduled-at 2026-01-15T10:00:00+03:00; --scheduled-at unknown очищает. Не запускает работу автоматически.
 """
 @discardableResult
 func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
@@ -134,7 +152,7 @@ func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
     case "task":
         guard args.count>=4,validIdentifier(args[1]),acceptedStatuses.contains(args[3]) else{throw DotsterError(text:cliHelp)}
         let id=args[1],title=try checked(args[2],limit:200),status=args[3]
-        let opt=try parseOptions(args.dropFirst(4),allowed:["--progress","--detail","--tool","--system","--project","--resume-prompt","--eta-seconds"])
+        let opt=try parseOptions(args.dropFirst(4),allowed:["--progress","--detail","--tool","--system","--project","--resume-prompt","--eta-seconds","--scheduled-at","--schedule-title"])
         guard opt["--tool"]==nil || opt["--system"]==nil else{throw DotsterError(text:"Укажите --tool или --system, не оба")}
         var progress:Int?=nil;let hasProgress=opt["--progress"] != nil
         if let value=opt["--progress"],value != "unknown" {
@@ -147,6 +165,11 @@ func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
             guard let n=Int(value),(0...604800).contains(n) else{throw DotsterError(text:"Оценка времени: 0...604800 секунд")};eta=n==0 ? nil:n
         }
         if let project=opt["--project"], !validIdentifier(project){throw DotsterError(text:"Некорректный ID проекта")}
+        if let when=opt["--scheduled-at"],when != "unknown",dotsterISODate(when)==nil{
+            throw DotsterError(text:"Дата: ISO 8601 с явным часовым поясом, например 2026-01-15T10:00:00+03:00")
+        }
+        if let title=opt["--schedule-title"]{_=try checked(title,limit:200);if opt["--scheduled-at"]=="unknown"{throw DotsterError(text:"Нельзя задать название при сбросе расписания")}}
+
         try store.change {state in
             if let project=opt["--project"],state.projects[project]==nil{throw DotsterError(text:"Сначала создайте проект")}
             let now=Date()
@@ -161,6 +184,14 @@ func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
             if let project=opt["--project"] {t.project=project}
             if let resume=opt["--resume-prompt"] {t.resume=String(resume.prefix(4000))}
             if opt["--eta-seconds"] != nil && status != "complete" {t.etaSeconds=eta}
+            if let when=opt["--scheduled-at"] {
+                t.scheduledAt=when=="unknown" ? nil:when
+                if when=="unknown"{t.scheduleTitle=nil}
+            }
+            if let title=opt["--schedule-title"]{
+                guard t.scheduledAt != nil else{throw DotsterError(text:"Сначала назначьте дату через --scheduled-at")}
+                t.scheduleTitle=title
+            }
             state.tasks[id]=t
         }
         return "Обновлено: "+id+" · "+status
@@ -191,21 +222,37 @@ func dotsterSelfTest() throws -> String {
     guard try a.read().tasks["test"]?.progress==100 else{throw DotsterError(text:"Проверка завершения не прошла")}
     _=try runDotsterCLI(["task","test","Тест","running","--progress","unknown"],store:a)
     guard try a.read().tasks["test"]?.progress==nil,try b.read()==DotsterState() else{throw DotsterError(text:"Проверка сброса или изоляции не прошла")}
+    _=try runDotsterCLI(["task","test","Тест","waiting","--scheduled-at","2026-01-15T10:00:00+03:00","--schedule-title","Назначение"],store:a)
+    _=try runDotsterCLI(["task","test","Тест","review"],store:a)
+    guard try a.read().tasks["test"]?.scheduledAt=="2026-01-15T10:00:00+03:00",
+          try a.read().tasks["test"]?.scheduleTitle=="Назначение" else{throw DotsterError(text:"Дата потерялась при смене статуса")}
+    do{_=try runDotsterCLI(["task","test","Тест","waiting","--scheduled-at","2026-01-15T10:00:00"],store:a);throw DotsterError(text:"Тест не отклонил дату без пояса")}catch let e as DotsterError{if e.text.hasPrefix("Тест"){throw e}}
+    _=try runDotsterCLI(["task","test","Тест","waiting","--scheduled-at","unknown"],store:a)
+    guard try a.read().tasks["test"]?.scheduledAt==nil,try a.read().tasks["test"]?.scheduleTitle==nil else{throw DotsterError(text:"Дата не сбросилась")}
+    // Restore a 1.0 numeric-date file in an isolated store, then read the current portable schema.
+    let old=JSONEncoder();old.outputFormatting=[.sortedKeys]
+    let oldData=try old.encode(a.read())
+    let legacy=base.appendingPathComponent("A/state.json")
+    try oldData.write(to:legacy,options:.atomic);_ = chmod(legacy.path,0o600)
+    guard try a.read().tasks["test"]?.status=="waiting" else{throw DotsterError(text:"Не прочитана база Mac 1.0")}
+    _=try runDotsterCLI(["task","test","Тест","waiting"],store:a)
+    guard let raw=try JSONSerialization.jsonObject(with:Data(contentsOf:legacy)) as? [String:Any],
+        let tasks=raw["tasks"] as? [String:Any],let row=tasks["test"] as? [String:Any],row["created"] is String else{throw DotsterError(text:"Не сохранена переносимая ISO дата")}
     for name in ["A","B"] { let dir=base.appendingPathComponent(name);var info=stat()
         guard lstat(dir.path,&info)==0,(info.st_mode&0o777)==0o700 else{throw DotsterError(text:"Права директории")}
         for f in ["state.json","state.lock"] {guard lstat(dir.appendingPathComponent(f).path,&info)==0,(info.st_mode&0o777)==0o600 else{throw DotsterError(text:"Права файла")}}
     }
-    return "PASS: две пустые независимые базы; проект; создание, обновление и завершение задачи; сохранение/сброс прогресса; права 700/600."
+    return "PASS: две пустые независимые базы; проект; создание, обновление и завершение задачи; сохранение/сброс прогресса; явные даты, миграция старой базы, права 700/600."
 }
 
-private let studioBackground=Color(red:0.11,green:0.12,blue:0.15)
-private let studioSurface=Color(red:0.17,green:0.18,blue:0.22)
-private let studioAccent=Color(red:0.65,green:0.49,blue:0.83)
-private let studioWire=Color(red:0.43,green:0.78,blue:0.68)
-private let studioReview=Color(red:0.48,green:0.86,blue:0.76)
-private let studioWait=Color(red:0.84,green:0.67,blue:0.42)
-private let studioInk=Color(red:0.91,green:0.92,blue:0.96)
-private let studioGrey=Color(red:0.65,green:0.67,blue:0.73)
+let studioBackground=Color(red:0.11,green:0.12,blue:0.15)
+let studioSurface=Color(red:0.17,green:0.18,blue:0.22)
+let studioAccent=Color(red:0.65,green:0.49,blue:0.83)
+let studioWire=Color(red:0.43,green:0.78,blue:0.68)
+let studioReview=Color(red:0.48,green:0.86,blue:0.76)
+let studioWait=Color(red:0.84,green:0.67,blue:0.42)
+let studioInk=Color(red:0.91,green:0.92,blue:0.96)
+let studioGrey=Color(red:0.65,green:0.67,blue:0.73)
 struct DotsterHex:Shape {
     func path(in r:CGRect)->Path {
         let points=[CGPoint(x:0.49,y:0.03),CGPoint(x:0.91,y:0.24),CGPoint(x:0.96,y:0.67),CGPoint(x:0.52,y:0.96),CGPoint(x:0.08,y:0.75),CGPoint(x:0.06,y:0.32)].map{CGPoint(x:$0.x*r.width,y:$0.y*r.height)}
@@ -222,17 +269,6 @@ struct DotsterAvatar:View {
         DotsterHex().fill(studioAccent).overlay(
             HStack(spacing:size*0.12){Capsule().fill(studioBackground).frame(width:size*0.096,height:size*0.14);Capsule().fill(studioBackground).frame(width:size*0.096,height:size*0.14)}
         ).frame(width:size,height:size).accessibilityLabel("Dotster")
-    }
-}
-struct StudioStars:View {
-    var body:some View {
-        Canvas{context,size in
-            for i in 0..<120{
-                let x=CGFloat((i*73+19)%997)/997*size.width,y=CGFloat((i*137+71)%991)/991*size.height
-                let radius:CGFloat=i%11==0 ? 1:0.55
-                context.fill(Path(ellipseIn:CGRect(x:x,y:y,width:radius*2,height:radius*2)),with:.color(.white.opacity(i%11==0 ? 0.19:0.065)))
-            }
-        }.accessibilityHidden(true).allowsHitTesting(false)
     }
 }
 @MainActor final class DotsterModel:ObservableObject {
@@ -255,40 +291,43 @@ struct StudioStars:View {
     func reload(){do{if let store{state=try store.read();error=nil}}catch{self.error=error.localizedDescription}}
     deinit{watcher?.cancel()}
     var tasks:[DotsterTask]{state.tasks.values.sorted{$0.updated>$1.updated}}
-    var active:[DotsterTask]{tasks.filter{!$0.done && $0.status != "deferred"}}
+    var active:[DotsterTask]{tasks.filter{!$0.done}}
     var history:[DotsterTask]{tasks.filter{$0.done}}
     var projects:[DotsterProject]{state.projects.values.sorted{$0.updated>$1.updated}}
 }
 struct DotsterCard:View {
     let task:DotsterTask
     let action:()->Void
-    private var edge:Color{task.status=="review" ? studioReview:task.status=="running" ? studioWire:task.status=="failed" ? Color.red:task.status=="unknown" ? studioGrey:studioWait}
+    private var edge:Color{task.running ? studioWire:DotsterLeftKind.classify(task).accent}
     var body:some View {
         Button(action:action){
             VStack(alignment:.leading,spacing:7){
-                HStack{Text(task.label.uppercased()).font(.system(size:10,weight:.semibold)).tracking(0.7).foregroundStyle(edge)
+                HStack{Text(task.displayStatus).font(.system(size:10,weight:.semibold)).tracking(0.7).foregroundStyle(edge)
                     Spacer(minLength:3)
                     if let p=task.progress{Text("\(p)%").font(.system(size:18,weight:.semibold,design:.rounded)).foregroundStyle(studioInk)}
                 }
                 Text(task.title).font(.system(size:15,weight:.semibold,design:.rounded)).foregroundStyle(studioInk).lineLimit(2)
                 if !task.detail.isEmpty{Text(task.detail).font(.system(size:11)).foregroundStyle(studioGrey).lineLimit(2)}
                 if let p=task.progress{GeometryReader{g in ZStack(alignment:.leading){Capsule().fill(.white.opacity(0.08));Capsule().fill(edge.opacity(0.8)).frame(width:g.size.width*CGFloat(p)/100)}}.frame(height:3)}
-                if !task.tool.isEmpty || task.etaSeconds != nil {
+                if !task.tool.isEmpty || task.etaSeconds != nil || task.scheduleDate != nil {
                     HStack{Text(task.tool.isEmpty ? "":task.tool).lineLimit(1)
-                        Spacer();if let seconds=task.etaSeconds,task.running{Text("≈ \(max(1,seconds/60)) мин")}}
+                        Spacer()
+                        if let when=task.scheduleDate,task.pendingSchedule{Text(when.formatted(date:.abbreviated,time:.shortened)).lineLimit(1).foregroundStyle(edge)}
+                        else if let seconds=task.etaSeconds,task.running{Text("≈ \(max(1,seconds/60)) мин")}}
                     .font(.system(size:10)).foregroundStyle(studioGrey)
                 }
             }.padding(12)
              .frame(maxWidth:.infinity,alignment:.leading)
              .background(task.status=="review" ? Color.clear:studioSurface,in:RoundedRectangle(cornerRadius:13))
-             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(edge.opacity(task.status=="review" ? 0.9:0.18),lineWidth:1))
+             .background(!task.running && task.status != "review" ? edge.opacity(0.13):Color.clear,in:RoundedRectangle(cornerRadius:13))
+             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(edge.opacity(task.status=="review" ? 0.9:0.42),lineWidth:1.15))
         }.buttonStyle(.plain)
         .accessibilityLabel(task.title+", "+task.label)
     }
 }
 enum DotsterSheet:Identifiable {
-    case history,projects,task(DotsterTask),deferred
-    var id:String{switch self{case .history:return "history";case .projects:return "projects";case .deferred:return "deferred";case .task(let t):return t.id}}
+    case history,projects,project(DotsterProject),task(DotsterTask),deferred,settings
+    var id:String{switch self{case .history:return "history";case .projects:return "projects";case .deferred:return "deferred";case .settings:return "settings";case .project(let p):return "project-"+p.id;case .task(let t):return t.id}}
 }
 struct DotsterPoints:PreferenceKey {
     static var defaultValue:[String:Anchor<CGPoint>]=[:]
@@ -304,7 +343,7 @@ struct DotsterCables:View {
                 if let origin=points[t.running ? "avatar-right":"avatar-left"],let target=points["task-"+t.id]{
                     let a=g[origin],b=g[target]
                     if b.y>8 && b.y<g.size.height-8 && (t.running ? b.x>a.x+8 : b.x<a.x-8){
-                        let color=t.running ? studioWire:studioWait
+                        let color=t.running ? studioWire:DotsterLeftKind.classify(t).accent
                         let mid=(a.x+b.x)/2
                         Path{p in p.move(to:a);p.addCurve(to:b,control1:CGPoint(x:mid,y:a.y),control2:CGPoint(x:mid,y:b.y))}
                             .stroke(color.opacity(t.running ? 0.8:0.5),style:StrokeStyle(lineWidth:t.running ? 2:1.4,lineCap:.round,dash:t.running ? []:[4,5]))
@@ -315,9 +354,13 @@ struct DotsterCables:View {
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
+enum DotsterStageMode{case main,map,calendar,today,mini}
 struct DotsterStage:View {
     @ObservedObject var model:DotsterModel
+    var initialMode:DotsterStageMode = .main
+    @State private var mode:DotsterStageMode = .main
     @State private var mini=false
+    @State private var initialized=false
     @State private var previousSize=CGSize(width:900,height:600)
     @State private var sheet:DotsterSheet?
     private func toggleMini(){
@@ -325,11 +368,24 @@ struct DotsterStage:View {
         mini.toggle()
         DispatchQueue.main.async{if let w=NSApp.keyWindow{w.setContentSize(mini ? NSSize(width:235,height:245):previousSize)}}
     }
+    private func sectionLabel(_ text:String)->some View {
+        HStack(spacing:6){Text(text).font(.system(size:8,weight:.semibold)).tracking(0.7).foregroundStyle(studioGrey)
+            Rectangle().fill(studioGrey.opacity(0.25)).frame(height:0.6)}
+            .padding(.horizontal,4)
+    }
     private func column(_ rows:[DotsterTask],left:Bool)->some View{
-        ScrollView{VStack(spacing:8){ForEach(rows){t in
-            DotsterCard(task:t){sheet = .task(t)}
-                .transformAnchorPreference(key:DotsterPoints.self,value:left ? .trailing:.leading){v,a in v["task-"+t.id]=a}
-        }}.padding(2)}.scrollIndicators(.hidden)
+        let first=left ? rows.filter{$0.isLeftDeferred}.count:0
+        let arranged=left ? rows.filter{$0.isLeftDeferred}+rows.filter{!$0.isLeftDeferred}:rows
+        return ScrollView{
+            VStack(spacing:8){
+                if first>0{sectionLabel("ОТЛОЖЕННЫЕ")}
+                ForEach(Array(arranged.enumerated()),id:\.element.id){i,t in
+                    if left && i==first && i<arranged.count{sectionLabel("НУЖНО ВНИМАНИЕ")}
+                    DotsterCard(task:t){sheet = .task(t)}
+                        .transformAnchorPreference(key:DotsterPoints.self,value:left ? .trailing:.leading){v,a in v["task-"+t.id]=a}
+                }
+            }.padding(2)
+        }.scrollIndicators(.visible)
     }
     var body:some View {
         Group{
@@ -341,6 +397,10 @@ struct DotsterStage:View {
                         Text(t.title+(t.progress.map{" · \($0)%"} ?? "")).font(.system(size:10)).lineLimit(1).foregroundStyle(studioGrey)
                     }
                 }.frame(minWidth:220,minHeight:215).padding(8)
+            }else if mode == .calendar || mode == .today {
+                DotsterCalendarView(tasks:model.tasks,close:{mode = .main},open:{sheet = .task($0)},initialTab:mode == .today ? .today:.schedule).frame(minWidth:570,minHeight:405)
+            }else if mode == .map {
+                DotsterMapView(projects:model.projects,tasks:model.tasks,close:{mode = .main},open:{sheet = .project($0)}).frame(minWidth:570,minHeight:405)
             }else{
                 VStack(spacing:0){
                     HStack(spacing:12){
@@ -348,10 +408,13 @@ struct DotsterStage:View {
                         Text("Dotster").font(.system(size:13,weight:.semibold,design:.rounded))
                         Text("Локально").font(.system(size:10)).foregroundStyle(studioGrey)
                         Spacer()
+                        Button{mode = .calendar}label:{Image(systemName:"calendar")}.help("Календарь назначений")
+                        Button{mode = .map}label:{Image(systemName:"point.3.connected.trianglepath.dotted")}.help("Карта проектов")
                         Button{sheet = .projects}label:{Image(systemName:"folder")}.help("Проекты")
                         Button{sheet = .deferred}label:{Image(systemName:"clock")}.help("Отложенные")
                         Button{sheet = .history}label:{Image(systemName:"clock.arrow.circlepath")}.help("История")
                         Button{model.reload()}label:{Image(systemName:"arrow.clockwise")}.help("Обновить")
+                        Button{sheet = .settings}label:{Image(systemName:"gearshape")}.help("Настройки")
                     }.buttonStyle(.plain).padding(14).background(studioSurface)
                     if let error=model.error{Text(error).font(.caption).foregroundStyle(.orange).padding(6)}
                     GeometryReader{g in
@@ -359,11 +422,16 @@ struct DotsterStage:View {
                         HStack(spacing:18){
                             column(model.active.filter{!$0.running},left:true).frame(maxWidth:.infinity)
                             VStack(spacing:12){
-                                Button(action:toggleMini){DotsterAvatar(size:size)}.buttonStyle(.plain).help("Свернуть")
+                                DotsterAvatar(size:size)
+                                    .overlay{DotsterAvatarGesture(single:toggleMini,double:{mode = .map},hold:{mode = .calendar})}
+                                    .help("Клик — мини · двойной — карта · удержание — календарь")
+                                    .accessibilityAction{toggleMini()}
+                                    .accessibilityAction(named:Text("Карта проектов")){mode = .map}
+                                    .accessibilityAction(named:Text("Календарь")){mode = .calendar}
                                     .transformAnchorPreference(key:DotsterPoints.self,value:.leading){v,a in v["avatar-left"]=a}
                                     .transformAnchorPreference(key:DotsterPoints.self,value:.trailing){v,a in v["avatar-right"]=a}
                                 Text(model.active.isEmpty ? "В ожидании":model.active.count>1 ? "Задач: \(model.active.count)":"В работе").font(.system(size:13,weight:.medium))
-                                Text("Статусы из локальной базы").font(.system(size:10)).foregroundStyle(studioGrey).multilineTextAlignment(.center)
+                                Text("2× · карта / удержать · календарь").font(.system(size:10)).foregroundStyle(studioGrey).multilineTextAlignment(.center)
                             }.frame(width:size+28)
                             column(model.active.filter{ $0.running },left:false).frame(maxWidth:.infinity)
                         }.padding(.horizontal,16).frame(maxHeight:.infinity)
@@ -376,11 +444,11 @@ struct DotsterStage:View {
                             Button{sheet = .task(t)}label:{HStack{Image(systemName:t.status=="complete" ? "checkmark.circle.fill":"xmark.circle").foregroundStyle(studioWire);Text(t.title).lineLimit(1);if t.status=="complete"{Text("100%").foregroundStyle(studioGrey)}}.font(.system(size:11)).padding(9).background(studioSurface,in:RoundedRectangle(cornerRadius:9))}.buttonStyle(.plain)
                         }}.padding(.horizontal,16)}.scrollIndicators(.hidden).padding(.vertical,8)
                     }else{Text("Пока нет завершённых задач").font(.system(size:11)).foregroundStyle(studioGrey).frame(maxWidth:.infinity,alignment:.leading).padding(16)}
-                }.frame(minWidth:650,minHeight:420)
+                }.frame(minWidth:570,minHeight:405)
             }
         }.foregroundStyle(studioInk).background(studioBackground)
             .preferredColorScheme(.dark)
-            .onAppear{model.start()}
+            .onAppear{model.start();if !initialized{initialized=true;mode=initialMode;mini=initialMode == .mini}}
             .sheet(item:$sheet){item in DotsterInspector(model:model,sheet:item)}
     }
 }
@@ -395,21 +463,26 @@ struct DotsterInspector:View {
                 switch sheet{
                 case .history: list(model.history,empty:"История пока пуста")
                 case .deferred:list(model.tasks.filter{$0.status=="deferred"},empty:"Нет отложенных задач")
+                case .settings:DotsterSettingsView()
+                case .project(let p):projectDetail(model.state.projects[p.id] ?? p)
                 case .projects:
                     if model.projects.isEmpty{Text("Пока нет проектов").foregroundStyle(studioGrey)}
                     ForEach(model.projects){p in
-                        VStack(alignment:.leading,spacing:8){
-                            Text(p.title).font(.headline)
-                            if !p.detail.isEmpty{Text(p.detail).foregroundStyle(studioGrey).textSelection(.enabled)}
-                            ForEach(model.tasks.filter{$0.project==p.id}){t in Text(t.label+" · "+t.title).font(.caption)}
-                        }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface,in:RoundedRectangle(cornerRadius:12))
+                        projectDetail(p)
                     }
                 case .task(let t):detail(model.state.tasks[t.id] ?? t)
                 }
             }
         }.padding(20).frame(minWidth:440,minHeight:330).foregroundStyle(studioInk).background(studioBackground)
     }
-    private var heading:String{switch sheet{case .history:return "История";case .projects:return "Проекты";case .deferred:return "Отложенные задачи";case .task:return "Задача"}}
+    private var heading:String{switch sheet{case .history:return "История";case .projects:return "Проекты";case .deferred:return "Отложенные задачи";case .settings:return "Настройки";case .project:return "Проект";case .task:return "Задача"}}
+    private func projectDetail(_ p:DotsterProject)->some View {
+        VStack(alignment:.leading,spacing:8){
+            Text(p.title).font(.headline)
+            if !p.detail.isEmpty{Text(p.detail).foregroundStyle(studioGrey).textSelection(.enabled)}
+            ForEach(model.tasks.filter{$0.project==p.id}){t in Text(t.label+" · "+t.title).font(.caption)}
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface,in:RoundedRectangle(cornerRadius:12))
+    }
     @ViewBuilder private func list(_ rows:[DotsterTask],empty:String)->some View {
         if rows.isEmpty{Text(empty).foregroundStyle(studioGrey)}
         ForEach(rows){t in detail(t).padding(12).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface,in:RoundedRectangle(cornerRadius:10))}
@@ -418,6 +491,7 @@ struct DotsterInspector:View {
         VStack(alignment:.leading,spacing:8){
             Text(t.title).font(.headline).textSelection(.enabled)
             Text(t.label+(t.progress.map{" · \($0)%"} ?? " · процент неизвестен")).foregroundStyle(studioGrey)
+            if let date=t.scheduleDate{Text("Назначено: "+date.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(studioAccent);if let name=t.scheduleTitle{Text(name).font(.caption)}}
             if !t.detail.isEmpty{Text(t.detail).textSelection(.enabled)}
             if !t.tool.isEmpty{Text("Инструмент, указанный исполнителем: "+t.tool).font(.caption).foregroundStyle(studioGrey)}
             if let resume=t.resume,!resume.isEmpty{Text("Продолжение").font(.caption.bold());Text(resume).textSelection(.enabled)}
@@ -446,12 +520,35 @@ struct DotsterApp:App {
             }catch{fputs("Ошибка: "+error.localizedDescription+"\n",stderr);exit(1)}
         }else{
             #if QA
-            if args.first=="--qa-render",args.count==2{
+            if args.first=="--qa-render",args.count==7{
                 do{
-                    let model=DotsterModel()
-                    let renderer=ImageRenderer(content:DotsterStage(model:model).frame(width:900,height:600))
-                    guard let image=renderer.nsImage,let t=image.tiffRepresentation,let rep=NSBitmapImageRep(data:t),let bytes=rep.representation(using:.png,properties:[:]) else{throw DotsterError(text:"Render failed")}
-                    try bytes.write(to:URL(fileURLWithPath:args[1]));print("PASS: empty UI render")
+                    let out=URL(fileURLWithPath:args[1]),w=CGFloat(Double(args[2])!),h=CGFloat(Double(args[3])!)
+                    let dir=URL(fileURLWithPath:args[4],isDirectory:true)
+                    let store=try DotsterStore(directory:dir)
+                    if args[5]=="fixture"{
+                        _=try runDotsterCLI(["project","fixture","Тестовый проект","--detail","Нейтральный пример"],store:store)
+                        _=try runDotsterCLI(["task","fixture-run","Проверить исходники","running","--progress","40","--project","fixture"],store:store)
+                        let t=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+                        _=try runDotsterCLI(["task","fixture-plan","Подготовить материал","waiting","--scheduled-at",t,"--schedule-title","Подготовить материал"],store:store)
+                        _=try runDotsterCLI(["task","fixture-wait","Ждём ответ","waiting"],store:store)
+                        _=try runDotsterCLI(["task","fixture-review","Проверка результата","review"],store:store)
+                        _=try runDotsterCLI(["task","fixture-error","Ошибка инструмента","failed"],store:store)
+                    }
+                    let model=DotsterModel(store:store);model.reload()
+                    let suite="org.dotster.qa."+UUID().uuidString,d=UserDefaults(suiteName:suite)!
+                    defer{d.removePersistentDomain(forName:suite)}
+                    d.set(false,forKey:"dotsterStarMotion")
+                    let app=NSApplication.shared;app.setActivationPolicy(.accessory);app.finishLaunching()
+                    let mode:DotsterStageMode=args[6]=="calendar" ? .calendar:args[6]=="map" ? .map:args[6]=="mini" ? .mini:args[6]=="today" ? .today:.main
+                    let view=NSHostingView(rootView:DotsterStage(model:model,initialMode:mode).frame(width:w,height:h).defaultAppStorage(d))
+                    let window=NSWindow(contentRect:NSRect(x:40,y:40,width:w,height:h),styleMask:[.borderless],backing:.buffered,defer:false)
+                    window.isReleasedWhenClosed=false;window.alphaValue=0.03;window.contentView=view;window.orderFrontRegardless()
+                    view.layoutSubtreeIfNeeded();RunLoop.current.run(until:Date().addingTimeInterval(0.65))
+                    guard let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{throw DotsterError(text:"Native capture failed")}
+                    view.cacheDisplay(in:view.bounds,to:rep)
+                    guard let bytes=rep.representation(using:.png,properties:[:]) else{throw DotsterError(text:"PNG encoding failed")}
+                    try bytes.write(to:out);window.orderOut(nil);window.close()
+                    print("PASS native UI",args[5],args[6],w,h)
                 }catch{fputs(error.localizedDescription+"\n",stderr);exit(1)}
                 return
             }

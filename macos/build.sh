@@ -16,7 +16,11 @@ stage="$(mktemp -d "$(dirname "$target")/.dotster-build.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 app="$stage/Dotster.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target arm64-apple-macos14.0 Dotster.swift -o "$app/Contents/MacOS/Dotster"
+# Build both native slices even when compiling on only one architecture.
+/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target arm64-apple-macos14.0 Dotster.swift DotsterViews.swift DotsterStars.swift -o "$stage/Dotster-arm64"
+/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target x86_64-apple-macos14.0 Dotster.swift DotsterViews.swift DotsterStars.swift -o "$stage/Dotster-x86_64"
+/usr/bin/lipo -create "$stage/Dotster-arm64" "$stage/Dotster-x86_64" -output "$app/Contents/MacOS/Dotster"
+chmod 755 "$app/Contents/MacOS/Dotster"
 cp Info.plist "$app/Contents/Info.plist"
 cp Dotster.icns "$app/Contents/Resources/Dotster.icns"
 /usr/bin/codesign --force --sign - "$app"
