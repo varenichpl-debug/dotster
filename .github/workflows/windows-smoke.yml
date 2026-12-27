@@ -1,0 +1,31 @@
+name: Windows smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-smoke.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run real Setup.cmd entry point without installation
+        shell: cmd
+        run: call windows\Setup.cmd --smoke "%RUNNER_TEMP%\dotster-smoke"
+      - name: Store rendered stage images and smoke output
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotster-windows-smoke
+          path: ${{ runner.temp }}/dotster-smoke
+          if-no-files-found: error
