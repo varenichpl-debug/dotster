@@ -287,7 +287,7 @@ struct DotsterSettingsView:View{
             if reduceMotion{Text("Системная настройка «Уменьшение движения» включает статичный фон.").font(.caption).foregroundStyle(studioGrey)}
             Text("Звёзды всегда видны. При скрытии окна анимация останавливается; при выключении остаётся статичный фон.").font(.caption).foregroundStyle(studioGrey)
             Divider()
-            Text("Dotster · 1.1.0 beta.1").font(.headline)
+            Text("Dotster · 1.1.1 beta.1").font(.headline)
             Text("Локальные записи; никаких автоматических подключений к ChatGPT, телеметрии или внешних серверов.").font(.caption).foregroundStyle(studioGrey)
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
