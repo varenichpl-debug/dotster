@@ -2,7 +2,9 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 title Dotster - Windows setup
-echo Dotster - local setup - Windows BETA
+set "SMOKE="
+if /i "%~1"=="--smoke" set "SMOKE=1"
+echo Dotster 1.1.0-beta.1 - local setup - Windows BETA
 echo No network, no administrator privileges, no external installations.
 echo.
 if "%LOCALAPPDATA%"=="" goto profile_missing
@@ -32,6 +34,7 @@ echo [3/4] Testing the actual compiled command-line interface...
 "%BUILD%\DotsterCLI.exe" --cli self-test > "%BUILD%\self-test.log" 2>&1
 if errorlevel 1 goto test_failed
 type "%BUILD%\self-test.log"
+if defined SMOKE goto smoke
 
 echo [4/4] Installing only into your personal application folder...
 if not exist "%APPDIR%" mkdir "%APPDIR%" || goto install_failed
@@ -51,6 +54,27 @@ echo You can open the installed Dotster.exe again using Open Dotster.cmd.
 echo Build log folder: %BUILD%
 pause
 exit /b 0
+
+:smoke
+echo [4/4] Testing the built GUI without opening the real profile...
+start "" /wait "%BUILD%\Dotster.exe" --smoke "%BUILD%"
+if errorlevel 1 goto smoke_failed
+if not exist "%BUILD%\gui-smoke.txt" goto smoke_failed
+type "%BUILD%\gui-smoke.txt"
+if not "%~2"=="" (
+    if not exist "%~2" mkdir "%~2" || goto smoke_failed
+    copy /y "%BUILD%\*-*.png" "%~2\" >nul || goto smoke_failed
+    copy /y "%BUILD%\self-test.log" "%~2\" >nul || goto smoke_failed
+    copy /y "%BUILD%\gui-smoke.txt" "%~2\" >nul || goto smoke_failed
+)
+echo No install was performed. Test folder: %BUILD%
+exit /b 0
+
+:smoke_failed
+echo ERROR: GUI smoke test failed.
+if exist "%BUILD%\gui-smoke-error.txt" type "%BUILD%\gui-smoke-error.txt"
+echo Logs: %BUILD%
+goto failure
 
 :profile_missing
 echo ERROR: LOCALAPPDATA is missing. Run under a normal Windows user account.
@@ -88,5 +112,5 @@ echo Close Dotster, check the permissions and try once again.
 echo Logs: %BUILD%
 goto failure
 :failure
-pause
+if not defined SMOKE pause
 exit /b 1
