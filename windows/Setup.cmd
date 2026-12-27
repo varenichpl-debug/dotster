@@ -4,7 +4,7 @@ chcp 65001 >nul
 title Dotster - Windows setup
 set "SMOKE="
 if /i "%~1"=="--smoke" set "SMOKE=1"
-echo Dotster 1.1.0-beta.1 - local setup - Windows BETA
+echo Dotster 1.1.1-beta.1 - local setup - Windows BETA
 echo No network, no administrator privileges, no external installations.
 echo.
 if "%LOCALAPPDATA%"=="" goto profile_missing

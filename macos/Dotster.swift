@@ -39,6 +39,7 @@ struct DotsterProject: Codable, Identifiable, Equatable {
 }
 struct DotsterState: Codable, Equatable {
     var schema = 1
+    var lastTaskWrite:String? = nil
     var tasks: [String:DotsterTask] = [:]
     var projects: [String:DotsterProject] = [:]
 }
@@ -103,6 +104,8 @@ final class DotsterStore {
         guard bytes.count<=20_000_000 else { throw DotsterError(text:"Достигнут предел локальной базы") }
         try bytes.write(to:stateURL,options:.atomic)
         guard chmod(stateURL.path,0o600)==0 else { throw DotsterError(text:"Не удалось защитить файл состояния") }
+        guard try Data(contentsOf:stateURL)==bytes else{throw DotsterError(text:"Запись не подтверждена; повторите ту же команду")}
+        _=try readUnlocked()
     }
     func read() throws -> DotsterState { try withLock { try readUnlocked() } }
     func change(_ update:(inout DotsterState)throws->Void) throws {
@@ -193,8 +196,9 @@ func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
                 t.scheduleTitle=title
             }
             state.tasks[id]=t
+            state.lastTaskWrite=ISO8601DateFormatter().string(from:now)
         }
-        return "Обновлено: "+id+" · "+status
+        return "Обновлено: "+id+" · "+status+" · verified:true"
     case "project":
         guard args.count>=3,validIdentifier(args[1]) else{throw DotsterError(text:cliHelp)}
         let id=args[1],title=try checked(args[2],limit:200)
@@ -214,7 +218,11 @@ func dotsterSelfTest() throws -> String {
     let a=try DotsterStore(directory:base.appendingPathComponent("A")),b=try DotsterStore(directory:base.appendingPathComponent("B"))
     guard try a.read()==DotsterState(),try b.read()==DotsterState() else{throw DotsterError(text:"Новая база не пустая")}
     _=try runDotsterCLI(["project","test","Тестовый проект","--detail","Изоляция"],store:a)
-    _=try runDotsterCLI(["task","test","Тест","running","--progress","25","--project","test"],store:a)
+    guard try a.read().lastTaskWrite==nil else{throw DotsterError(text:"Проект ошибочно обновил связь")}
+    let proof=try runDotsterCLI(["task","test","Тест","running","--progress","25","--project","test"],store:a)
+    guard proof.contains("verified:true"),let sent=try a.read().lastTaskWrite,let date=dotsterISODate(sent),abs(Date().timeIntervalSince(date))<3 else{throw DotsterError(text:"Запись не подтверждена")}
+    _=try runDotsterCLI(["show"],store:a)
+    guard try a.read().lastTaskWrite==sent else{throw DotsterError(text:"Чтение ошибочно обновило связь")}
     _=try runDotsterCLI(["task","test","Тест","running","--detail","Обновление"],store:a)
     guard try a.read().tasks["test"]?.progress==25,try b.read()==DotsterState() else{throw DotsterError(text:"Проверка изоляции или процента не прошла")}
     _=try runDotsterCLI(["task","test","Тест","review"],store:a)
@@ -242,7 +250,7 @@ func dotsterSelfTest() throws -> String {
         guard lstat(dir.path,&info)==0,(info.st_mode&0o777)==0o700 else{throw DotsterError(text:"Права директории")}
         for f in ["state.json","state.lock"] {guard lstat(dir.appendingPathComponent(f).path,&info)==0,(info.st_mode&0o777)==0o600 else{throw DotsterError(text:"Права файла")}}
     }
-    return "PASS: две пустые независимые базы; проект; создание, обновление и завершение задачи; сохранение/сброс прогресса; явные даты, миграция старой базы, права 700/600."
+    return "PASS: две пустые независимые базы; проект; создание, обновление и завершение задачи; сохранение/сброс прогресса; явные даты, подтверждённая запись без ложного heartbeat, миграция старой базы, права 700/600."
 }
 
 let studioBackground=Color(red:0.11,green:0.12,blue:0.15)
@@ -406,7 +414,13 @@ struct DotsterStage:View {
                     HStack(spacing:12){
                         Image(systemName:"desktopcomputer").foregroundStyle(studioAccent)
                         Text("Dotster").font(.system(size:13,weight:.semibold,design:.rounded))
-                        Text("Локально").font(.system(size:10)).foregroundStyle(studioGrey)
+                        TimelineView(.periodic(from:Date(),by:15)){ctx in
+                            let when=model.state.lastTaskWrite.flatMap(dotsterISODate)
+                            let fresh=when.map{let seconds=ctx.date.timeIntervalSince($0);return seconds>=0 && seconds<=120} ?? false
+                            Text(when.map{(fresh ? "Свежая запись · ":"Запись · ")+$0.formatted(date:.omitted,time:.shortened)} ?? "Нет записей")
+                                .font(.system(size:10)).foregroundStyle(fresh ? studioWire:studioGrey)
+                                .help("Последняя подтверждённая запись задачи через CLI. Не означает постоянного подключения к ChatGPT.")
+                        }
                         Spacer()
                         Button{mode = .calendar}label:{Image(systemName:"calendar")}.help("Календарь назначений")
                         Button{mode = .map}label:{Image(systemName:"point.3.connected.trianglepath.dotted")}.help("Карта проектов")

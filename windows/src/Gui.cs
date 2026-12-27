@@ -325,6 +325,8 @@ namespace Dotster {
         private readonly StageCanvas stage;
         private readonly Panel bar;
         private readonly FlowLayoutPanel actions;
+        private readonly Label lastWrite;
+        private readonly System.Windows.Forms.Timer freshness;
         private bool mini;
         private Size previous;
         public StudioWindow(bool smoke=false){
@@ -342,22 +344,34 @@ namespace Dotster {
             actions.Controls.Add(Button("Карта",65,delegate(){ShowProjects();}));
             actions.Controls.Add(Button("Тема",62,delegate(){Palette.Use(!Palette.Light);ApplyTheme();}));
             bar.Controls.Add(actions);
-            Label name=new Label{Text="◈  Dotster",AutoSize=true,Location=new Point(16,14),ForeColor=Palette.Ink,Font=new Font("Segoe UI Semibold",12,FontStyle.Bold,GraphicsUnit.Point)};
-            bar.Controls.Add(name);Controls.Add(stage);Controls.Add(bar);
+            Label name=new Label{Text="◈  Dotster",AutoSize=true,Location=new Point(16,4),ForeColor=Palette.Ink,Font=new Font("Segoe UI Semibold",12,FontStyle.Bold,GraphicsUnit.Point)};
+            bar.Controls.Add(name);
+            lastWrite=new Label{Text="Нет записей",AutoSize=false,Size=new Size(158,16),Location=new Point(16,27),ForeColor=Palette.Grey,Font=new Font("Segoe UI",8,FontStyle.Regular,GraphicsUnit.Point)};
+            bar.Controls.Add(lastWrite);Controls.Add(stage);Controls.Add(bar);
+            freshness=new System.Windows.Forms.Timer{Interval=15000};freshness.Tick+=delegate{UpdateFreshness();};
+            if(!smoke)freshness.Start();
             debounce=new System.Windows.Forms.Timer{Interval=140};debounce.Tick+=delegate{debounce.Stop();Reload();};
             if(!smoke)Shown+=delegate{Reload();stage.Focus();};
-            FormClosed+=delegate{debounce.Stop();debounce.Dispose();if(watcher!=null)watcher.Dispose();};
+            FormClosed+=delegate{freshness.Stop();freshness.Dispose();debounce.Stop();debounce.Dispose();if(watcher!=null)watcher.Dispose();};
             KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.F5){Reload();e.Handled=true;}};
         }
-        public void SmokeState(State value){current=value;stage.SetState(value,null);}
+        public void SmokeState(State value){current=value;stage.SetState(value,null);UpdateFreshness();}
         private Button Button(string label,int width,Action action){
             Button b=new Button{Text=label,Width=width,Height=31,Margin=new Padding(3,0,0,0),BackColor=Palette.Surface,ForeColor=Palette.Ink,FlatStyle=FlatStyle.Flat,Font=new Font("Segoe UI",9,FontStyle.Regular,GraphicsUnit.Point)};
             b.FlatAppearance.BorderSize=0;b.FlatAppearance.MouseOverBackColor=Palette.Border;b.Click+=delegate{action();};return b;
         }
+        private void UpdateFreshness() {
+            DateTimeOffset time;
+            bool known=Commands.TryScheduledDate(current.lastTaskWrite,out time);
+            double age=known?(DateTimeOffset.UtcNow-time.ToUniversalTime()).TotalSeconds:Double.MaxValue;
+            bool fresh=known && age>=0 && age<=120;
+            lastWrite.Text=known?(fresh?"Свежая запись · ":"Запись · ")+time.ToLocalTime().ToString("HH:mm"):"Нет записей";
+            lastWrite.ForeColor=fresh?Palette.Edge("running"):Palette.Grey;
+        }
         public void Reload() {
             try{
                 if(store==null)store=new Store(Store.DefaultDirectory);
-                current=store.Read(150);stage.SetState(current,null);
+                current=store.Read(150);stage.SetState(current,null);UpdateFreshness();
                 if(watcher==null)try{
                     watcher=new FileSystemWatcher(store.DirectoryPath,"state.json");
                     watcher.NotifyFilter=NotifyFilters.LastWrite|NotifyFilters.FileName|NotifyFilters.Size|NotifyFilters.CreationTime;
@@ -401,7 +415,7 @@ namespace Dotster {
         private void ApplyTheme() {
             BackColor=stage.BackColor=Palette.Bg;ForeColor=stage.ForeColor=Palette.Ink;
             bar.BackColor=actions.BackColor=Palette.Bar;
-            foreach(Control c in bar.Controls)if(c is Label)c.ForeColor=Palette.Ink;
+            foreach(Control c in bar.Controls)if(c is Label)c.ForeColor=Palette.Ink;UpdateFreshness();
             foreach(Control c in actions.Controls) {
                 Button b=c as Button;if(b!=null){b.BackColor=Palette.Surface;b.ForeColor=Palette.Ink;b.FlatAppearance.MouseOverBackColor=Palette.Border;}
             }
