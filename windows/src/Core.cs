@@ -19,6 +19,8 @@ namespace Dotster {
         public string project { get; set; }
         public string resume { get; set; }
         public int? etaSeconds { get; set; }
+        public string scheduledAt { get; set; }
+        public string scheduleTitle { get; set; }
         public string created { get; set; }
         public string updated { get; set; }
     }
@@ -115,10 +117,30 @@ namespace Dotster {
     }
 
     public static class Commands {
+        public const string Version="1.1.0-beta.1";
+        public static bool TryScheduledDate(string input,out DateTimeOffset value) {
+            value=default(DateTimeOffset);
+            return input!=null && Regex.IsMatch(input,@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z",RegexOptions.CultureInvariant)
+                && DateTimeOffset.TryParse(input,CultureInfo.InvariantCulture,DateTimeStyles.None,out value);
+        }
+        public static int Group(TaskRecord t) {
+            switch(t.status) {
+                case "running":return 6; case "review":return 2;
+                case "deferred":return 1; case "blocked":case "failed":return 3;
+                case "waiting":return 4; case "queued":return 0;
+                default:return 5;
+            }
+        }
+        public static IEnumerable<TaskRecord> ScheduledOn(State s,DateTime day) {
+            return s.tasks.Values.Where(t=>!Done(t)).Select(t=>{DateTimeOffset d;return new { task=t,date=TryScheduledDate(t.scheduledAt,out d)?(DateTimeOffset?)d:null };})
+                .Where(x=>x.date.HasValue&&x.date.Value.LocalDateTime.Date==day.Date)
+                .OrderBy(x=>x.date.Value).ThenBy(x=>x.task.id,StringComparer.Ordinal).Select(x=>x.task);
+        }
+
         public static readonly HashSet<string> Statuses=new HashSet<string>(
             new string[]{"running","queued","review","waiting","blocked","deferred","failed","complete","cancelled","unknown"},StringComparer.Ordinal);
         public const string Help="Dotster — локальный CLI\n"
-            +"  --cli show\n  --cli bootstrap\n  --cli task ID \"Название\" STATUS [--progress 0..100|unknown] [--detail \"Комментарий\"] [--tool \"Программа\"] [--eta-seconds N] [--resume-prompt \"Продолжение\"] [--project ID]\n"
+            +"  --cli show\n  --cli bootstrap\n  --cli task ID \"Название\" STATUS [--progress 0..100|unknown] [--detail \"Комментарий\"] [--tool \"Программа\"] [--eta-seconds N] [--resume-prompt \"Продолжение\"] [--project ID] [--scheduled-at ISO8601|unknown] [--schedule-title \"Подпись\"]\n"
             +"  --cli project ID \"Название\" [--detail \"Описание\"]\n  --cli self-test\n"
             +"Статусы: running, queued, review, waiting, blocked, deferred, failed, complete, cancelled, unknown.\n"
             +"Без --progress предыдущее значение сохраняется; --progress unknown сбрасывает, complete ставит 100.";
@@ -170,7 +192,7 @@ namespace Dotster {
             if(args[0]=="task") {
                 if(args.Length<4 || !ValidID(args[1]) || !Statuses.Contains(args[3])) throw new ArgumentException(Help);
                 ValidateTitle(args[2]); string id=args[1],status=args[3];
-                Dictionary<string,string> o=Opt(args,4,new string[]{"--detail","--progress","--tool","--system","--eta-seconds","--resume-prompt","--project"});
+                Dictionary<string,string> o=Opt(args,4,new string[]{"--detail","--progress","--tool","--system","--eta-seconds","--resume-prompt","--project","--scheduled-at","--schedule-title"});
                 if(o.ContainsKey("--tool")&&o.ContainsKey("--system")) throw new ArgumentException("Укажи либо --tool, либо --system.");
                 int? progress=null, eta=null;
                 bool hasProgress=o.ContainsKey("--progress");
@@ -178,6 +200,16 @@ namespace Dotster {
                     progress=ParseInt(o["--progress"],0,100);
                     if(progress.Value==100 && status!="complete") throw new ArgumentException("100% допустимы только при complete.");
                 }
+                bool hasScheduled=o.ContainsKey("--scheduled-at");
+                string scheduled=null;
+                if(hasScheduled && o["--scheduled-at"]!="unknown") {
+                    DateTimeOffset Parsed;
+                    if(!TryScheduledDate(o["--scheduled-at"],out Parsed)) throw new ArgumentException("Дата: ISO 8601 с часовым поясом (например 2030-01-02T18:00:00+03:00), либо unknown.");
+                    scheduled=Parsed.ToString("o",CultureInfo.InvariantCulture);
+                }
+                bool hasScheduleTitle=o.ContainsKey("--schedule-title");
+                if(hasScheduleTitle && hasScheduled && scheduled==null) throw new ArgumentException("Нельзя задать подпись при сбросе даты.");
+                string scheduleTitle=hasScheduleTitle?Limit(o["--schedule-title"],200):null;
                 bool hasEta=o.ContainsKey("--eta-seconds");
                 if(hasEta) { int n=ParseInt(o["--eta-seconds"],0,604800); if(n!=0) eta=n; }
                 if(o.ContainsKey("--project")&&!ValidID(o["--project"])) throw new ArgumentException("Некорректный ID проекта.");
@@ -193,6 +225,14 @@ namespace Dotster {
                     if(o.ContainsKey("--system")) t.tool=Limit(o["--system"],80);
                     if(o.ContainsKey("--project")) t.project=o["--project"];
                     if(o.ContainsKey("--resume-prompt")) t.resume=Limit(o["--resume-prompt"],4000);
+                    if(hasScheduleTitle) {
+                        DateTimeOffset check;
+                        if(!TryScheduledDate(hasScheduled?scheduled:t.scheduledAt,out check))
+                            throw new ArgumentException("Сначала укажите явную дату через --scheduled-at.");
+                    }
+                    if(hasScheduled) t.scheduledAt=scheduled;
+                    if(hasScheduleTitle) t.scheduleTitle=scheduleTitle;
+                    else if(hasScheduled && scheduled==null) t.scheduleTitle=null;
                     s.tasks[id]=t;
                 });
                 return "Обновлено: "+id+" · "+status;
@@ -221,6 +261,23 @@ namespace Dotster {
                 bool rejected=false; try{Run(new string[]{"task","test","Тест","running","--progress","125"},a);}catch(ArgumentException){rejected=true;}
                 Require(rejected && a.Read().tasks["test"].status=="deferred","ошибка не меняет базу");
                 Require(b.Read().tasks.Count==0 && b.Read().projects.Count==0,"изоляция");
+                Run(new string[]{"task","test","Тест","queued","--scheduled-at","2030-01-03T00:30:00+03:00","--schedule-title","Созвон"},a);
+                DateTimeOffset dd;TaskRecord dated=a.Read().tasks["test"];
+                Require(TryScheduledDate(dated.scheduledAt,out dd) && dd.Offset==TimeSpan.FromHours(3) && dated.scheduleTitle=="Созвон","дата и часовой пояс");
+                Require(ScheduledOn(a.Read(),dd.LocalDateTime.Date).Count()==1,"календарь показывает явную дату");
+                Run(new string[]{"task","test","Тест","queued","--detail","Сохранить дату"},a);
+                Require(a.Read().tasks["test"].scheduledAt==dated.scheduledAt,"обновление сохраняет дату");
+                bool zoneless=false;
+                try{Run(new string[]{"task","test","Тест","queued","--scheduled-at","2030-01-03T00:30:00"},a);}catch(ArgumentException){zoneless=true;}
+                Require(zoneless && a.Read().tasks["test"].scheduledAt==dated.scheduledAt,"без часового пояса состояние не меняется");
+                Run(new string[]{"task","test","Тест","complete"},a);
+                Require(!ScheduledOn(a.Read(),dd.LocalDateTime.Date).Any(),"завершённая задача не в расписании");
+                Run(new string[]{"task","test","Тест","queued","--scheduled-at","unknown"},a);
+                Require(a.Read().tasks["test"].scheduledAt==null && a.Read().tasks["test"].scheduleTitle==null,"сброс явной даты");
+                bool noDate=false, invalidClear=false;
+                try{Run(new string[]{"task","test","Тест","queued","--schedule-title","Без даты"},a);}catch(ArgumentException){noDate=true;}
+                try{Run(new string[]{"task","test","Тест","queued","--scheduled-at","unknown","--schedule-title","Недопустимо"},a);}catch(ArgumentException){invalidClear=true;}
+                Require(noDate && invalidClear && a.Read().tasks["test"].scheduleTitle==null,"подпись без даты отклоняется");
                 // Multiple real writers using separate Store instances, no lost card.
                 Exception failure=null; object guard=new object(); List<Thread> workers=new List<Thread>();
                 for(int i=0;i<8;i++){int n=i; Thread t=new Thread(delegate(){try{Store c=new Store(a.DirectoryPath);Run(new string[]{"task","worker"+n,"Параллельная задача","queued"},c);}catch(Exception e){lock(guard){failure=e;}}});workers.Add(t);t.Start();}
@@ -233,7 +290,7 @@ namespace Dotster {
                 Require(stopped && File.ReadAllText(corrupted.StatePath)==broken,"повреждённая база не сброшена");
                 // Ensure persisted JSON is readable through the actual show entry.
                 Require(Run(new string[]{"show"},a).Contains("worker7"),"show");
-                return "PASS: пустые независимые базы; проект; создание/обновление/завершение; сохранение и сброс процента; отложенная задача; отклонение неверной команды; 8 параллельных записей; сохранение повреждённой базы; show.";
+                return "PASS: пустые независимые базы; проект; создание/обновление/завершение; сохранение и сброс процента; отложенная задача; отклонение неверной команды; 8 параллельных записей; сохранение повреждённой базы; явная дата/часовой пояс/сброс; show.";
             } finally { Directory.Delete(root,true); }
         }
         public static bool Done(TaskRecord t){return t.status=="complete"||t.status=="cancelled";}
