@@ -298,7 +298,10 @@ struct DotsterAvatar:View {
     }
     func reload(){do{if let store{state=try store.read();error=nil}}catch{self.error=error.localizedDescription}}
     deinit{watcher?.cancel()}
-    var tasks:[DotsterTask]{state.tasks.values.sorted{$0.updated>$1.updated}}
+    var tasks: [DotsterTask] {
+        // Persisted timestamps have second precision. Keep simultaneous updates in a stable order.
+        state.tasks.values.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
+    }
     var active:[DotsterTask]{tasks.filter{!$0.done}}
     var history:[DotsterTask]{tasks.filter{$0.done}}
     var projects:[DotsterProject]{state.projects.values.sorted{$0.updated>$1.updated}}
@@ -329,13 +332,24 @@ struct DotsterCard:View {
              .background(task.status=="review" ? Color.clear:studioSurface,in:RoundedRectangle(cornerRadius:13))
              .background(!task.running && task.status != "review" ? edge.opacity(0.13):Color.clear,in:RoundedRectangle(cornerRadius:13))
              .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(edge.opacity(task.status=="review" ? 0.9:0.42),lineWidth:1.15))
+             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .accessibilityLabel(task.title+", "+task.label)
     }
 }
-enum DotsterSheet:Identifiable {
-    case history,projects,project(DotsterProject),task(DotsterTask),deferred,settings
-    var id:String{switch self{case .history:return "history";case .projects:return "projects";case .deferred:return "deferred";case .settings:return "settings";case .project(let p):return "project-"+p.id;case .task(let t):return t.id}}
+enum DotsterSheet:Identifiable, Equatable {
+    case history,projects,project(DotsterProject),task(DotsterTask),deferred,settings,day(String)
+    var id: String {
+        switch self {
+        case .history: return "history"
+        case .projects: return "projects"
+        case .deferred: return "deferred"
+        case .settings: return "settings"
+        case .project(let p): return "project-" + p.id
+        case .task(let t): return "task-" + t.id
+        case .day(let day): return "day-" + day
+        }
+    }
 }
 struct DotsterPoints:PreferenceKey {
     static var defaultValue:[String:Anchor<CGPoint>]=[:]
@@ -395,6 +409,78 @@ struct DotsterStage:View {
             }.padding(2)
         }.scrollIndicators(.visible)
     }
+    private var toolbar: some View {
+        let calendarOpen = mode == .calendar || mode == .today
+        return HStack(spacing: 12) {
+            LucideIcon.monitor.foregroundStyle(studioAccent)
+                .dotsterHint("Задачи хранятся на этом Mac")
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("Dotster").font(.system(size: 13, weight: .semibold, design: .rounded))
+                Circle()
+                    .fill(studioAccent)
+                    .frame(width: 4, height: 4)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                    .accessibilityHidden(true)
+                Text("Локально").font(.system(size: 10)).foregroundStyle(studioGrey)
+                TimelineView(.periodic(from: Date(), by: 15)) { context in
+                    let when = model.state.lastTaskWrite.flatMap(dotsterISODate)
+                    let fresh = when.map { (0...120).contains(context.date.timeIntervalSince($0)) } ?? false
+                    Text(when.map { (fresh ? "Свежая запись · " : "Запись · ") + $0.formatted(date: .omitted, time: .shortened) } ?? "Нет записей")
+                        .font(.system(size: 10))
+                        .foregroundStyle(fresh ? studioWire : studioGrey)
+                        .lineLimit(1)
+                        .help("Последняя подтверждённая запись задачи через CLI. Не означает постоянного подключения к ChatGPT.")
+                }
+                .padding(.leading, 5)
+            }
+            Spacer()
+            HStack(spacing: 3) {
+                DotsterBarButton("Календарь задач", .calendar, selected: calendarOpen && sheet == nil) {
+                    mode = calendarOpen ? .main : .calendar
+                }
+                DotsterBarButton("Карта проектов", .network,
+                                 selected: mode == .map && sheet == nil) {
+                    mode = mode == .map ? .main : .map
+                }
+                DotsterBarButton("Список проектов", .folder, selected: sheet == .projects) { sheet = .projects }
+                DotsterBarButton("Отложенные задачи", .hourglass, selected: sheet == .deferred) { sheet = .deferred }
+                DotsterBarButton("История задач", .history, selected: sheet == .history) { sheet = .history }
+                DotsterBarButton("Обновить данные", .refresh, style: .refresh) { model.reload() }
+                DotsterBarButton("Настройки", .settings, selected: sheet == .settings) { sheet = .settings }
+            }
+        }
+        .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 8)
+        .background(studioSurface)
+    }
+
+    @ViewBuilder private var dashboard: some View {
+        GeometryReader{g in
+            let size=max(82,min(165,g.size.width*0.21,g.size.height*0.41))
+            HStack(spacing:18){
+                column(model.active.filter{!$0.running},left:true).frame(maxWidth:.infinity)
+                VStack(spacing:12){
+                    DotsterAvatar(size:size)
+                        .overlay{DotsterAvatarGesture(single:toggleMini,double:{mode = .map},hold:{mode = .calendar})}
+                        .help("Клик — мини · двойной — карта · удержание — календарь")
+                        .accessibilityAction{toggleMini()}
+                        .accessibilityAction(named:Text("Карта проектов")){mode = .map}
+                        .accessibilityAction(named:Text("Календарь")){mode = .calendar}
+                        .transformAnchorPreference(key:DotsterPoints.self,value:.leading){v,a in v["avatar-left"]=a}
+                        .transformAnchorPreference(key:DotsterPoints.self,value:.trailing){v,a in v["avatar-right"]=a}
+                    Text(model.active.isEmpty ? "В ожидании":model.active.count>1 ? "Задач: \(model.active.count)":"В работе").font(.system(size:13,weight:.medium))
+                    Text("2× · карта / удержать · календарь").font(.system(size:10)).foregroundStyle(studioGrey).multilineTextAlignment(.center)
+                }.frame(width:size+28)
+                column(model.active.filter{ $0.running },left:false).frame(maxWidth:.infinity)
+            }.padding(.horizontal,16).frame(maxHeight:.infinity)
+                .overlayPreferenceValue(DotsterPoints.self){points in DotsterCables(points:points,tasks:model.active)}
+        }
+        .padding(.vertical, 16)
+        .background(StudioStars())
+        DotsterCompletedRow(tasks: model.tasks.filter { $0.status == "complete" },
+                            openTask: { sheet = .task($0) },
+                            openHistory: { sheet = .history })
+    }
+
     var body:some View {
         Group{
             if mini {
@@ -405,91 +491,117 @@ struct DotsterStage:View {
                         Text(t.title+(t.progress.map{" · \($0)%"} ?? "")).font(.system(size:10)).lineLimit(1).foregroundStyle(studioGrey)
                     }
                 }.frame(minWidth:220,minHeight:215).padding(8)
-            }else if mode == .calendar || mode == .today {
-                DotsterCalendarView(tasks:model.tasks,close:{mode = .main},open:{sheet = .task($0)},initialTab:mode == .today ? .today:.schedule).frame(minWidth:570,minHeight:405)
-            }else if mode == .map {
-                DotsterMapView(projects:model.projects,tasks:model.tasks,close:{mode = .main},open:{sheet = .project($0)}).frame(minWidth:570,minHeight:405)
             }else{
                 VStack(spacing:0){
-                    HStack(spacing:12){
-                        Image(systemName:"desktopcomputer").foregroundStyle(studioAccent)
-                        Text("Dotster").font(.system(size:13,weight:.semibold,design:.rounded))
-                        TimelineView(.periodic(from:Date(),by:15)){ctx in
-                            let when=model.state.lastTaskWrite.flatMap(dotsterISODate)
-                            let fresh=when.map{let seconds=ctx.date.timeIntervalSince($0);return seconds>=0 && seconds<=120} ?? false
-                            Text(when.map{(fresh ? "Свежая запись · ":"Запись · ")+$0.formatted(date:.omitted,time:.shortened)} ?? "Нет записей")
-                                .font(.system(size:10)).foregroundStyle(fresh ? studioWire:studioGrey)
-                                .help("Последняя подтверждённая запись задачи через CLI. Не означает постоянного подключения к ChatGPT.")
-                        }
-                        Spacer()
-                        Button{mode = .calendar}label:{Image(systemName:"calendar")}.help("Календарь назначений")
-                        Button{mode = .map}label:{Image(systemName:"point.3.connected.trianglepath.dotted")}.help("Карта проектов")
-                        Button{sheet = .projects}label:{Image(systemName:"folder")}.help("Проекты")
-                        Button{sheet = .deferred}label:{Image(systemName:"clock")}.help("Отложенные")
-                        Button{sheet = .history}label:{Image(systemName:"clock.arrow.circlepath")}.help("История")
-                        Button{model.reload()}label:{Image(systemName:"arrow.clockwise")}.help("Обновить")
-                        Button{sheet = .settings}label:{Image(systemName:"gearshape")}.help("Настройки")
-                    }.buttonStyle(.plain).padding(14).background(studioSurface)
+                    toolbar
                     if let error=model.error{Text(error).font(.caption).foregroundStyle(.orange).padding(6)}
-                    GeometryReader{g in
-                        let size=max(82,min(165,g.size.width*0.21,g.size.height*0.41))
-                        HStack(spacing:18){
-                            column(model.active.filter{!$0.running},left:true).frame(maxWidth:.infinity)
-                            VStack(spacing:12){
-                                DotsterAvatar(size:size)
-                                    .overlay{DotsterAvatarGesture(single:toggleMini,double:{mode = .map},hold:{mode = .calendar})}
-                                    .help("Клик — мини · двойной — карта · удержание — календарь")
-                                    .accessibilityAction{toggleMini()}
-                                    .accessibilityAction(named:Text("Карта проектов")){mode = .map}
-                                    .accessibilityAction(named:Text("Календарь")){mode = .calendar}
-                                    .transformAnchorPreference(key:DotsterPoints.self,value:.leading){v,a in v["avatar-left"]=a}
-                                    .transformAnchorPreference(key:DotsterPoints.self,value:.trailing){v,a in v["avatar-right"]=a}
-                                Text(model.active.isEmpty ? "В ожидании":model.active.count>1 ? "Задач: \(model.active.count)":"В работе").font(.system(size:13,weight:.medium))
-                                Text("2× · карта / удержать · календарь").font(.system(size:10)).foregroundStyle(studioGrey).multilineTextAlignment(.center)
-                            }.frame(width:size+28)
-                            column(model.active.filter{ $0.running },left:false).frame(maxWidth:.infinity)
-                        }.padding(.horizontal,16).frame(maxHeight:.infinity)
-                            .overlayPreferenceValue(DotsterPoints.self){points in DotsterCables(points:points,tasks:model.active)}
-                    }.background(StudioStars())
-                    HStack{Text("ГОТОВО").font(.system(size:10,weight:.semibold)).tracking(1).foregroundStyle(studioGrey);Spacer();Button("История"){sheet = .history}.font(.system(size:11)).buttonStyle(.plain)}
-                        .padding(.horizontal,16).padding(.top,10)
-                    if !model.history.isEmpty {
-                        ScrollView(.horizontal){HStack(spacing:8){ForEach(Array(model.history.prefix(5))){t in
-                            Button{sheet = .task(t)}label:{HStack{Image(systemName:t.status=="complete" ? "checkmark.circle.fill":"xmark.circle").foregroundStyle(studioWire);Text(t.title).lineLimit(1);if t.status=="complete"{Text("100%").foregroundStyle(studioGrey)}}.font(.system(size:11)).padding(9).background(studioSurface,in:RoundedRectangle(cornerRadius:9))}.buttonStyle(.plain)
-                        }}.padding(.horizontal,16)}.scrollIndicators(.hidden).padding(.vertical,8)
-                    }else{Text("Пока нет завершённых задач").font(.system(size:11)).foregroundStyle(studioGrey).frame(maxWidth:.infinity,alignment:.leading).padding(16)}
+                    if mode == .calendar || mode == .today {
+                        DotsterCalendarView(tasks: model.tasks, close: { mode = .main },
+                                            open: { sheet = .task($0) }, openDay: { sheet = .day($0) },
+                                            initialTab: mode == .today ? .today : .schedule)
+                    } else if mode == .map {
+                        DotsterMapView(projects:model.projects,tasks:model.tasks,close:{mode = .main},open:{sheet = .project($0)})
+                    } else {
+                        dashboard
+                    }
                 }.frame(minWidth:570,minHeight:405)
             }
         }.foregroundStyle(studioInk).background(studioBackground)
             .preferredColorScheme(.dark)
+            .disabled(sheet != nil)
+            .allowsHitTesting(sheet == nil)
+            .accessibilityHidden(sheet != nil)
+            .overlay {
+                if let item = sheet {
+                    // The backdrop covers the entire window, including the toolbar.
+                    ZStack {
+                        Button { sheet = nil } label: {
+                            Color.black.opacity(0.36).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .accessibilityHidden(true)
+                        DotsterInspector(model: model, sheet: item, close: { sheet = nil },
+                                         openTask: { sheet = .task($0) })
+                            .id(item.id)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 48)
+                    }
+                }
+            }
+            .dotsterHintLayer()
             .onAppear{model.start();if !initialized{initialized=true;mode=initialMode;mini=initialMode == .mini}}
-            .sheet(item:$sheet){item in DotsterInspector(model:model,sheet:item)}
     }
 }
 struct DotsterInspector:View {
     @ObservedObject var model:DotsterModel;let sheet:DotsterSheet
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
+    let openTask: (DotsterTask) -> Void
+
     var body:some View {
+        let panel = RoundedRectangle(cornerRadius: 15, style: .continuous)
         VStack(alignment:.leading,spacing:12){
-            HStack{Text(heading).font(.title2.bold());Spacer();Button("Закрыть"){dismiss()}}
-            Divider()
-            ScrollView{
-                switch sheet{
-                case .history: list(model.history,empty:"История пока пуста")
-                case .deferred:list(model.tasks.filter{$0.status=="deferred"},empty:"Нет отложенных задач")
-                case .settings:DotsterSettingsView()
-                case .project(let p):projectDetail(model.state.projects[p.id] ?? p)
-                case .projects:
-                    if model.projects.isEmpty{Text("Пока нет проектов").foregroundStyle(studioGrey)}
-                    ForEach(model.projects){p in
-                        projectDetail(p)
-                    }
-                case .task(let t):detail(model.state.tasks[t.id] ?? t)
+            HStack {
+                Text(heading).font(.title2.bold())
+                Spacer()
+                if case .day = sheet {
+                    DotsterBarButton("Закрыть список на день", .x, style: .compact, action: close)
+                        .keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Закрыть", action: close).keyboardShortcut(.cancelAction)
                 }
             }
-        }.padding(20).frame(minWidth:440,minHeight:330).foregroundStyle(studioInk).background(studioBackground)
+            Divider()
+            inspectorContents
+        }
+        .padding(20)
+        .frame(maxWidth: 520, maxHeight: 480, alignment: .topLeading)
+        .foregroundStyle(studioInk)
+        .background(studioBackground, in: panel)
+        .overlay(panel.strokeBorder(studioAccent.opacity(0.3), lineWidth: 1))
+        .contentShape(panel)
+        .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape, close)
     }
-    private var heading:String{switch sheet{case .history:return "История";case .projects:return "Проекты";case .deferred:return "Отложенные задачи";case .settings:return "Настройки";case .project:return "Проект";case .task:return "Задача"}}
+
+    @ViewBuilder private var inspectorContents: some View {
+        switch sheet {
+        case .day(let day):
+            let rows = DotsterDates.schedule(model.tasks)[day] ?? []
+            Text("Назначено · \(rows.count)").font(.caption).foregroundStyle(studioAccent)
+            DotsterCalendarRows(rows: rows, scheduled: true, open: openTask)
+            Text("Сохранённое расписание и последний статус.").font(.caption2).foregroundStyle(studioGrey)
+        case .history:
+            ScrollView { list(model.history, empty: "История пока пуста") }
+        case .deferred:
+            ScrollView { list(model.tasks.filter { $0.status == "deferred" }, empty: "Нет отложенных задач") }
+        case .settings:
+            ScrollView { DotsterSettingsView() }
+        case .project(let p):
+            ScrollView { projectDetail(model.state.projects[p.id] ?? p) }
+        case .projects:
+            ScrollView {
+                if model.projects.isEmpty { Text("Пока нет проектов").foregroundStyle(studioGrey) }
+                ForEach(model.projects) { projectDetail($0) }
+            }
+        case .task(let t):
+            ScrollView { detail(model.state.tasks[t.id] ?? t) }
+        }
+    }
+
+    private var heading: String {
+        switch sheet {
+        case .history: return "История"
+        case .projects: return "Проекты"
+        case .deferred: return "Отложенные задачи"
+        case .settings: return "Настройки"
+        case .project: return "Проект"
+        case .task: return "Задача"
+        case .day(let day): return day
+        }
+    }
     private func projectDetail(_ p:DotsterProject)->some View {
         VStack(alignment:.leading,spacing:8){
             Text(p.title).font(.headline)
@@ -529,7 +641,10 @@ struct DotsterApp:App {
             do{
                 let words=Array(args.dropFirst())
                 if words.isEmpty || words==["help"] || words==["--help"]{print(cliHelp)}
-                else if words==["self-test"]{print(try dotsterSelfTest())}
+                else if words == ["self-test"] {
+                    if Bundle.main.bundleURL.pathExtension == "app" { try LucideIcon.checkResources() }
+                    print(try dotsterSelfTest())
+                }
                 else{print(try runDotsterCLI(words,store:DotsterStore()))}
             }catch{fputs("Ошибка: "+error.localizedDescription+"\n",stderr);exit(1)}
         }else{

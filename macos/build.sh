@@ -17,12 +17,16 @@ trap 'rm -rf -- "$stage"' EXIT
 app="$stage/Dotster.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # Build both native slices even when compiling on only one architecture.
-/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target arm64-apple-macos14.0 Dotster.swift DotsterViews.swift DotsterStars.swift -o "$stage/Dotster-arm64"
-/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target x86_64-apple-macos14.0 Dotster.swift DotsterViews.swift DotsterStars.swift -o "$stage/Dotster-x86_64"
+sources=(Dotster.swift DotsterViews.swift DotsterStars.swift DotsterToolbar.swift LucideIcon.swift)
+/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target arm64-apple-macos14.0 "${sources[@]}" -o "$stage/Dotster-arm64"
+/usr/bin/swiftc -O -parse-as-library -module-name Dotster -target x86_64-apple-macos14.0 "${sources[@]}" -o "$stage/Dotster-x86_64"
 /usr/bin/lipo -create "$stage/Dotster-arm64" "$stage/Dotster-x86_64" -output "$app/Contents/MacOS/Dotster"
 chmod 755 "$app/Contents/MacOS/Dotster"
 cp Info.plist "$app/Contents/Info.plist"
 cp Dotster.icns "$app/Contents/Resources/Dotster.icns"
+mkdir -p "$app/Contents/Resources/Lucide"
+cp Lucide/*.svg "$app/Contents/Resources/Lucide/"
+cp ThirdPartyLicenses.txt "$app/Contents/Resources/"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict --verbose=2 "$app"
 "$app/Contents/MacOS/Dotster" --cli self-test

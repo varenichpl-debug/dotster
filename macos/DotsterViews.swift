@@ -1,6 +1,90 @@
 import SwiftUI
 import AppKit
 
+struct DotsterCompletedRow: View {
+    let tasks: [DotsterTask]
+    let openTask: (DotsterTask) -> Void
+    let openHistory: () -> Void
+    @State private var historyHovered = false
+    @Environment(\.isEnabled) private var enabled
+
+    private let minimumChipWidth: CGFloat = 64
+    private let chipHeight: CGFloat = 28
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Готово:")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(studioGrey)
+                .fixedSize()
+            if tasks.isEmpty {
+                Text("Пока нет завершённых задач")
+                    .foregroundStyle(studioGrey)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                GeometryReader { space in
+                    // Measure only candidates that could fit between the two fixed labels.
+                    let limit = min(tasks.count, Int(max(0, space.size.width) / minimumChipWidth))
+                    ViewThatFits(in: .horizontal) {
+                        ForEach((0...limit).reversed(), id: \.self) { count in
+                            HStack(spacing: 6) {
+                                ForEach(tasks.prefix(count)) { task in chip(task) }
+                                if count < tasks.count { overflow(tasks.count - count) }
+                            }
+                            .fixedSize()
+                        }
+                    }
+                }
+                .frame(height: chipHeight)
+            }
+            Button(action: openHistory) {
+                Text("История")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(historyHovered && enabled ? studioAccent : studioInk)
+                    .animation(.easeOut(duration: 0.12), value: historyHovered)
+                    .frame(height: chipHeight)
+                    .contentShape(Rectangle())
+            }
+            .fixedSize()
+            .onHover { historyHovered = $0 }
+        }
+        .font(.system(size: 11))
+        .lineLimit(1)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func chip(_ task: DotsterTask) -> some View {
+        Button { openTask(task) } label: {
+            HStack(spacing: 6) {
+                LucideIcon.circleCheck.foregroundStyle(studioWire)
+                Text(task.title).frame(maxWidth: 152, alignment: .leading)
+            }
+            .padding(.horizontal, 9)
+            .frame(minWidth: minimumChipWidth, minHeight: chipHeight)
+            .background(studioSurface, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .help(task.title)
+        .accessibilityLabel(Text(task.title))
+    }
+
+    private func overflow(_ remaining: Int) -> some View {
+        Button(action: openHistory) {
+            Text(verbatim: "\(remaining)+")
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .padding(.horizontal, 9)
+                .frame(height: chipHeight)
+                .background(studioAccent.opacity(0.20), in: RoundedRectangle(cornerRadius: 9))
+                .contentShape(Rectangle())
+        }
+        .help("Открыть историю")
+        .accessibilityLabel("Скрыто выполненных задач: \(remaining). Открыть историю")
+    }
+}
+
 enum DotsterLeftKind{
     case schedule,waiting,review,unknown,blocked
     var accent:Color{
@@ -105,10 +189,10 @@ enum DotsterDates{
 enum DotsterCalendarTab:String,CaseIterable{case schedule="Запланировано",today="Сегодня"}
 struct DotsterCalendarView:View {
     let tasks:[DotsterTask];let close:()->Void;let open:(DotsterTask)->Void
+    let openDay: (String) -> Void
     var initialTab:DotsterCalendarTab = .schedule
     @State private var tab:DotsterCalendarTab = .schedule
     @State private var month=DotsterDates.first(Date())
-    @State private var detailDay:String?=nil
     @State private var initialized=false
     private var schedule:[String:[DotsterTask]]{DotsterDates.schedule(tasks)}
     var body:some View {
@@ -120,43 +204,49 @@ struct DotsterCalendarView:View {
                 studioBackground;StudioStars()
                 VStack(spacing:compact ? 8:12){
                     HStack(spacing:9){
-                        Button(action:close){Image(systemName:"xmark").frame(width:30,height:30).background(.white.opacity(0.06),in:Circle())}.buttonStyle(.plain)
-                            .keyboardShortcut(.escape,modifiers:[]).accessibilityLabel("Закрыть календарь")
+                        DotsterBarButton("Закрыть календарь", .x, action: close)
+                            .keyboardShortcut(.cancelAction)
                         VStack(alignment:.leading,spacing:2){
                             Text("Календарь задач").font(.system(size:compact ? 17:23,weight:.semibold)).lineLimit(1)
                             Text("Локальное время").font(.caption).foregroundStyle(studioGrey)
                         }
                         Spacer(minLength:2)
-                        HStack(spacing:4){ForEach(DotsterCalendarTab.allCases,id:\.self){item in
-                            Button{tab=item;detailDay=nil}label:{
-                                Text(item.rawValue).font(.system(size:compact ? 10:12,weight:.medium))
-                                    .padding(.horizontal,compact ? 7:12).padding(.vertical,7)
-                                    .foregroundStyle(tab==item ? studioAccent:studioGrey)
-                                    .background(tab==item ? studioAccent.opacity(0.17):Color.clear,in:RoundedRectangle(cornerRadius:7))
-                            }.buttonStyle(.plain)
-                        }}.padding(3).background(studioSurface,in:RoundedRectangle(cornerRadius:9))
+                        HStack(spacing: 0) {
+                            ForEach(DotsterCalendarTab.allCases, id: \.self) { item in
+                                Button { tab = item } label: {
+                                    Text(item.rawValue)
+                                        .font(.system(size: compact ? 10 : 12, weight: .medium))
+                                        .padding(.horizontal, compact ? 7 : 12).padding(.vertical, 7)
+                                        .foregroundStyle(tab == item ? studioAccent : studioGrey)
+                                        .background(tab == item ? studioAccent.opacity(0.17) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 7))
+                                        .padding(.vertical, 3).padding(.horizontal, 2)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(tab == item ? .isSelected : [])
+                            }
+                        }.background(studioSurface, in: RoundedRectangle(cornerRadius: 9))
                     }
                     if tab == .schedule{calendar(compact:compact)}else{journal.frame(width:min(cw,960))}
                 }.frame(width:cw,height:ch,alignment:.top)
-                if let day=detailDay{
-                    Color.black.opacity(0.36).onTapGesture{detailDay=nil}
-                    dayDetail(day).frame(width:max(1,min(520,w-24)),height:max(1,min(480,h-24)))
-                }
             }.frame(width:w,height:h).clipped()
         }.onAppear{if !initialized{initialized=true;tab=initialTab}}
     }
-    private func move(_ step:Int){if let d=DotsterDates.calendar.date(byAdding:.month,value:step,to:month){month=DotsterDates.first(d);detailDay=nil}}
+    private func move(_ step:Int){if let d=DotsterDates.calendar.date(byAdding:.month,value:step,to:month){month=DotsterDates.first(d)}}
     private func calendar(compact:Bool)->some View {
         let weeks=DotsterDates.weeks(month),by=schedule
         let keys=Set(weeks.flatMap{$0}.compactMap{$0}.map(DotsterDates.key))
         let count=keys.reduce(0){$0+(by[$1]?.count ?? 0)}
         return VStack(spacing:6){
             HStack{
-                Button{move(-1)}label:{Image(systemName:"chevron.left").frame(width:25,height:25)}.buttonStyle(.plain)
+                DotsterBarButton("Предыдущий месяц", .chevronLeft, style: .compact) { move(-1) }
                 Text(DotsterDates.month.string(from:month).capitalized).font(.system(size:compact ? 15:18,weight:.semibold)).foregroundStyle(studioInk)
-                Button{move(1)}label:{Image(systemName:"chevron.right").frame(width:25,height:25)}.buttonStyle(.plain)
+                DotsterBarButton("Следующий месяц", .chevronRight, style: .compact) { move(1) }
                 Spacer();Text("\(count) назначено").font(.caption).foregroundStyle(studioGrey)
-                Button{month=DotsterDates.first(Date())}label:{Image(systemName:"arrow.uturn.backward").frame(width:25,height:25)}.buttonStyle(.plain).help("Текущий месяц")
+                DotsterBarButton("Текущий месяц", .calendarRange, style: .compact) {
+                    month = DotsterDates.first(Date())
+                }
             }.foregroundStyle(studioAccent)
             HStack(spacing:5){ForEach(["Пн","Вт","Ср","Чт","Пт","Сб","Вс"],id:\.self){Text($0).font(.caption2).foregroundStyle(studioGrey).frame(maxWidth:.infinity)}}
             GeometryReader{grid in
@@ -178,21 +268,33 @@ struct DotsterCalendarView:View {
         }
     }
     private func cell(_ date:Date,rows:[DotsterTask],height:CGFloat,limit:Int)->some View {
-        let k=DotsterDates.key(date),today=DotsterDates.calendar.isDateInToday(date),dense=height<100
-        return Button{detailDay=k}label:{
+        let k=DotsterDates.key(date),today=DotsterDates.calendar.isDateInToday(date),dense=height<110
+        return Button{openDay(k)}label:{
             VStack(alignment:.leading,spacing:dense ? 2:5){
                 HStack{
                     Text(String(DotsterDates.calendar.component(.day,from:date))).font(.system(size:dense ? 12:15,weight:today ? .bold:.medium)).foregroundStyle(today ? studioAccent:studioInk)
                     Spacer(minLength:0);if rows.count>limit{Text("+\(rows.count-limit)").font(.caption2).foregroundStyle(studioAccent)}
                 }
-                ForEach(Array(rows.prefix(limit))){r in
-                    if height<70{
-                        HStack(spacing:3){Text(r.scheduleClock ?? "").font(.system(size:8.5,weight:.semibold)).foregroundStyle(r.done ? studioReview:studioAccent)
-                            Text(r.scheduleName).font(.system(size:9)).lineLimit(1).foregroundStyle(studioInk);Spacer(minLength:0)}
-                    }else{
-                        VStack(alignment:.leading,spacing:1){
-                            HStack(spacing:3){Text(r.scheduleClock ?? "").font(.system(size:dense ? 9:10,weight:.semibold)).foregroundStyle(r.done ? studioReview:studioAccent);Spacer(minLength:0);if r.done{Image(systemName:r.status=="complete" ? "checkmark.circle.fill":"xmark.circle").font(.caption2).foregroundStyle(studioReview)}}
-                            Text(r.scheduleName).font(.system(size:dense ? 9.5:11,weight:.medium)).foregroundStyle(studioInk).lineLimit(height>=112 && rows.count<=2 ? 2:1)
+                ForEach(Array(rows.prefix(limit))) { r in
+                    // Keep the status beside the whole entry so it never pushes the title down.
+                    HStack(spacing: 3) {
+                        let inline = height < 80 && rows.count > 1
+                        let layout = inline ? AnyLayout(HStackLayout(spacing: 3))
+                                            : AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
+                        layout {
+                            Text(r.scheduleClock ?? "")
+                                .font(.system(size: dense ? 9 : 10, weight: .semibold))
+                                .foregroundStyle(r.done ? studioReview : studioAccent)
+                                .fixedSize()
+                            Text(r.scheduleName)
+                                .font(.system(size: dense ? 9.5 : 11, weight: .medium))
+                                .foregroundStyle(studioInk)
+                                .lineLimit(height >= 136 && rows.count <= 2 ? 2 : 1)
+                        }
+                        Spacer(minLength: 0)
+                        if r.done && height >= 70 {
+                            (r.status == "complete" ? LucideIcon.circleCheck : LucideIcon.circleX)
+                                .foregroundStyle(studioReview)
                         }
                     }
                 };Spacer(minLength:0)
@@ -207,34 +309,40 @@ struct DotsterCalendarView:View {
         return VStack(alignment:.leading,spacing:10){
             Text(DotsterDates.day.string(from:Date()).capitalized).font(.headline)
             Text("Зарегистрировано сегодня · \(rows.count)").font(.caption).foregroundStyle(studioGrey)
-            if rows.isEmpty{empty("Сегодня ещё не зарегистрировано задач.")}
-            else{ScrollView{LazyVStack(spacing:7){ForEach(rows){item($0,scheduled:false)}}}.scrollIndicators(.visible)}
+            DotsterCalendarRows(rows: rows, scheduled: false, open: open)
             Text("Дневной журнал, не расписание.").font(.caption2).foregroundStyle(studioGrey)
         }.frame(maxHeight:.infinity,alignment:.top)
     }
-    private func dayDetail(_ day:String)->some View{
-        let rows=schedule[day] ?? []
-        return VStack(alignment:.leading,spacing:10){
-            HStack{Text(day).font(.title2.bold());Spacer();Button{detailDay=nil}label:{Image(systemName:"xmark.circle.fill").font(.title2)}.buttonStyle(.plain)}
-            Text("Назначено · \(rows.count)").font(.caption).foregroundStyle(studioAccent)
-            if rows.isEmpty{empty("На эту дату ничего не назначено.")}
-            else{ScrollView{LazyVStack(spacing:7){ForEach(rows){item($0,scheduled:true)}}}.scrollIndicators(.visible)}
-            Text("Сохранённое расписание и последний статус.").font(.caption2).foregroundStyle(studioGrey)
-        }.padding(16).background(studioSurface,in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).strokeBorder(studioAccent.opacity(0.3),lineWidth:1))
+}
+
+struct DotsterCalendarRows: View {
+    let rows: [DotsterTask]
+    let scheduled: Bool
+    let open: (DotsterTask) -> Void
+
+    var body: some View {
+        if rows.isEmpty {
+            VStack(spacing: 9) {
+                LucideIcon.calendarMinus
+                Text(scheduled ? "На эту дату ничего не назначено." : "Сегодня ещё не зарегистрировано задач.").font(.caption)
+            }
+            .foregroundStyle(studioGrey).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 7) { ForEach(rows) { item($0) } }
+            }.scrollIndicators(.visible)
+        }
     }
-    private func empty(_ text:String)->some View{
-        VStack(spacing:9){Image(systemName:"calendar.badge.minus").font(.title2);Text(text).font(.caption)}
-            .foregroundStyle(studioGrey).frame(maxWidth:.infinity,maxHeight:.infinity)
-    }
-    private func item(_ t:DotsterTask,scheduled:Bool)->some View{
-        Button{detailDay=nil;open(t)}label:{
+    private func item(_ t:DotsterTask)->some View{
+        Button{open(t)}label:{
             HStack(alignment:.top,spacing:8){
                 Circle().fill(t.done ? studioReview:DotsterLeftKind.classify(t).accent).frame(width:6,height:6).padding(.top,5)
                 VStack(alignment:.leading,spacing:4){
                     Text(scheduled ? t.scheduleName:t.title).font(.system(size:13,weight:.medium)).foregroundStyle(studioInk)
                     Text(scheduled ? ((t.scheduleClock ?? "")+" · "+t.scheduleLabel):t.label).font(.caption).foregroundStyle(studioGrey)
-                };Spacer();Image(systemName:"chevron.right").font(.caption2).foregroundStyle(studioGrey)
+                };Spacer();LucideIcon.chevronRight.foregroundStyle(studioGrey)
             }.padding(11).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface.opacity(0.85),in:RoundedRectangle(cornerRadius:9))
+                .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }
@@ -247,7 +355,9 @@ struct DotsterMapView:View{
             let w=max(1,min(2200,g.size.width)),h=max(1,min(1800,g.size.height)),tight=w<720
             ZStack{studioBackground;StudioStars()
                 VStack(spacing:12){
-                    HStack{Button(action:close){Image(systemName:"xmark").frame(width:30,height:30).background(.white.opacity(0.08),in:Circle())}.buttonStyle(.plain).keyboardShortcut(.escape,modifiers:[])
+                    HStack{
+                        DotsterBarButton("Закрыть карту", .x, action: close)
+                            .keyboardShortcut(.escape,modifiers:[])
                         Text("Карта проектов").font(.system(size:tight ? 19:25,weight:.semibold));Spacer()
                         Text("\(projects.count) проектов").font(.caption).foregroundStyle(studioGrey)}
                     if projects.isEmpty{
@@ -263,11 +373,12 @@ struct DotsterMapView:View{
                                 ForEach(projects){p in Button{open(p)}label:{
                                     let rows=tasks.filter{$0.project==p.id}
                                     VStack(alignment:.leading,spacing:8){
-                                        HStack{Image(systemName:"folder").foregroundStyle(studioAccent);Text(p.title).font(.headline).foregroundStyle(studioInk);Spacer()}
+                                        HStack{LucideIcon.folder.foregroundStyle(studioAccent);Text(p.title).font(.headline).foregroundStyle(studioInk);Spacer()}
                                         Text(p.detail.isEmpty ? "Описание не задано":p.detail).font(.caption).foregroundStyle(studioGrey).lineLimit(3)
                                         Text("\(rows.count) задач · \(rows.filter{$0.running}.count) в работе").font(.caption2).foregroundStyle(studioAccent)
                                     }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
                                         .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(studioAccent.opacity(0.7),lineWidth:1))
+                                        .contentShape(Rectangle())
                                 }.buttonStyle(.plain)}
                             }}
                         }
