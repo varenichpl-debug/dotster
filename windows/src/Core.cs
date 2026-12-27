@@ -32,6 +32,7 @@ namespace Dotster {
     }
     public sealed class State {
         public int schema { get; set; }
+        public string lastTaskWrite { get; set; }
         public Dictionary<string, TaskRecord> tasks { get; set; }
         public Dictionary<string, ProjectRecord> projects { get; set; }
         public State() { schema=1; tasks=new Dictionary<string,TaskRecord>(StringComparer.Ordinal); projects=new Dictionary<string,ProjectRecord>(StringComparer.Ordinal); }
@@ -109,6 +110,8 @@ namespace Dotster {
                 // Same-volume atomic replace. No delete-and-rewrite fallback; preserve existing file on failure.
                 if(File.Exists(stateFile)) File.Replace(tmp,stateFile,null);
                 else File.Move(tmp,stateFile);
+                if(!File.ReadAllBytes(stateFile).SequenceEqual(data)) throw new IOException("Запись не подтверждена; повторите ту же команду.");
+                ReadUnlocked();
             } finally { if(File.Exists(tmp)) File.Delete(tmp); }
         }
         public void Update(Action<State> fn) {
@@ -117,7 +120,7 @@ namespace Dotster {
     }
 
     public static class Commands {
-        public const string Version="1.1.0-beta.1";
+        public const string Version="1.1.1-beta.1";
         public static bool TryScheduledDate(string input,out DateTimeOffset value) {
             value=default(DateTimeOffset);
             return input!=null && Regex.IsMatch(input,@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z",RegexOptions.CultureInvariant)
@@ -216,7 +219,9 @@ namespace Dotster {
                 store.Update(delegate(State s) {
                     TaskRecord t;
                     if(!s.tasks.TryGetValue(id,out t)) t=new TaskRecord{id=id,detail="",tool="",created=Now()};
+                    bool wasComplete=t.status=="complete";
                     t.title=args[2]; t.status=status; t.updated=Now();
+                    if(status!="complete" && !hasProgress && (wasComplete || t.progress==100)) t.progress=null;
                     if(hasProgress) t.progress=progress;
                     if(status=="complete") { t.progress=100; t.etaSeconds=null; }
                     else if(hasEta) t.etaSeconds=eta;
@@ -233,9 +238,9 @@ namespace Dotster {
                     if(hasScheduled) t.scheduledAt=scheduled;
                     if(hasScheduleTitle) t.scheduleTitle=scheduleTitle;
                     else if(hasScheduled && scheduled==null) t.scheduleTitle=null;
-                    s.tasks[id]=t;
+                    s.tasks[id]=t; s.lastTaskWrite=t.updated;
                 });
-                return "Обновлено: "+id+" · "+status;
+                return "Обновлено: "+id+" · "+status+" · verified:true";
             }
             throw new ArgumentException(Help);
         }
@@ -247,7 +252,11 @@ namespace Dotster {
                 Store a=new Store(Path.Combine(root,"A")), b=new Store(Path.Combine(root,"B"));
                 Require(a.Read().tasks.Count==0 && b.Read().tasks.Count==0,"новые базы пустые");
                 Run(new string[]{"project","p","Проект","--detail","Описание"},a);
-                Run(new string[]{"task","test","Тест","running","--progress","25","--project","p","--tool","Blender","--eta-seconds","120"},a);
+                Require(a.Read().lastTaskWrite==null,"проект не подтверждает связь");
+                string proof=Run(new string[]{"task","test","Тест","running","--progress","25","--project","p","--tool","Blender","--eta-seconds","120"},a);
+                string last=a.Read().lastTaskWrite; DateTimeOffset sent;
+                Require(proof.Contains("verified:true") && TryScheduledDate(last,out sent) && Math.Abs((DateTimeOffset.UtcNow-sent).TotalSeconds)<3,"подтверждённая запись");
+                Run(new string[]{"show"},a);Require(a.Read().lastTaskWrite==last,"чтение не обновляет связь");
                 Run(new string[]{"task","test","Тест","running","--detail","Промежуточный этап"},a);
                 State s=a.Read(); Require(s.tasks.Count==1 && s.tasks["test"].progress==25 && s.tasks["test"].etaSeconds==120 && s.tasks["test"].tool=="Blender","сохранение прогресса и полей");
                 Run(new string[]{"task","test","Тест","review"},a);
@@ -290,7 +299,7 @@ namespace Dotster {
                 Require(stopped && File.ReadAllText(corrupted.StatePath)==broken,"повреждённая база не сброшена");
                 // Ensure persisted JSON is readable through the actual show entry.
                 Require(Run(new string[]{"show"},a).Contains("worker7"),"show");
-                return "PASS: пустые независимые базы; проект; создание/обновление/завершение; сохранение и сброс процента; отложенная задача; отклонение неверной команды; 8 параллельных записей; сохранение повреждённой базы; явная дата/часовой пояс/сброс; show.";
+                return "PASS: пустые независимые базы; проект; создание/обновление/завершение; сохранение и сброс процента; отложенная задача; отклонение неверной команды; 8 параллельных записей; сохранение повреждённой базы; явная дата/часовой пояс/сброс; подтверждённая запись без ложного heartbeat; show.";
             } finally { Directory.Delete(root,true); }
         }
         public static bool Done(TaskRecord t){return t.status=="complete"||t.status=="cancelled";}
